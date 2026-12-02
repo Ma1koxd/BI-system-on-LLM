@@ -73,6 +73,8 @@ def local_provider(*replies):
                 "LLM_MODEL": "test-model",
                 "NO_PROXY": "127.0.0.1",
                 "no_proxy": "127.0.0.1",
+                **{name: "" for name in ("ALL_PROXY", "HTTP_PROXY", "HTTPS_PROXY",
+                                          "all_proxy", "http_proxy", "https_proxy")},
             }
             with patch.dict(os.environ, settings):
                 yield requests
@@ -138,6 +140,24 @@ class ProviderProtocolTest(unittest.TestCase):
         with local_provider(tool_call("shift_summary", {}), narrative("F999")):
             with self.assertRaisesRegex(ProviderError, "неизвестный результат"):
                 run_chat(self.db, "Выпуск по сменам")
+
+    def test_planner_receives_original_question_and_answers(self):
+        question = "Сколько было простоев?"
+        clarifications = [{"topic": "period", "answer": "Последние пять смен"}]
+        with local_provider(tool_call("downtime_events", {"count": 5}), narrative("F1")) as requests:
+            run_chat(self.db, question, clarifications=clarifications)
+        data = json.loads(requests[0][1]["messages"][-1]["content"])
+        self.assertEqual(data["question"], question)
+        self.assertEqual(data["clarifications"], clarifications)
+
+    def test_planner_rejects_arguments_outside_the_selected_tool(self):
+        with local_provider(tool_call("equipment_load", {"metric": "output"})) as requests:
+            with self.assertRaisesRegex(ProviderError, "не поддерживает"):
+                run_chat(self.db, "Загрузка оборудования")
+        self.assertEqual(len(requests), 1)
+        spec = next(tool["function"] for tool in requests[0][1]["tools"]
+                    if tool["function"]["name"] == "equipment_load")
+        self.assertNotIn("metric", spec["parameters"]["properties"])
 
     def test_provider_error_is_reported(self):
         with local_provider((401, {"error": {"message": "Invalid credentials"}})) as requests:

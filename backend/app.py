@@ -8,6 +8,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from sqlalchemy.exc import SQLAlchemyError
 
 import analytics
 import llm
@@ -22,8 +23,15 @@ class RequestBody(BaseModel):
     context: dict[str, Cell] = Field(default_factory=dict, max_length=24)
 
 
+class ClarificationAnswer(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    topic: Literal["period", "equipment", "metric", "scope"]
+    answer: str = Field(min_length=1, max_length=1500)
+
+
 class ChatRequest(RequestBody):
     question: str = Field(min_length=1, max_length=1500)
+    clarifications: list[ClarificationAnswer] = Field(default_factory=list, max_length=4)
 
 
 class ToolRequest(RequestBody):
@@ -59,7 +67,7 @@ class KPI(BaseModel):
 
 
 class Point(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    tick: int
     label: str
     actual: float | None
     plan: float | None
@@ -83,10 +91,10 @@ class Report(BaseModel):
     recommendations: list[str]
 
 
-def direct_report(db, tool, arguments, context, mode):
+def direct_report(db, tool, arguments, context):
     report = analytics.execute_tool(db, tool, arguments, context)
     return {**report, "summary": " ".join(report["facts"]),
-            "recommendations": [report["recommendation"]], "mode": mode, "model": ""}
+            "recommendations": [report["recommendation"]], "mode": "direct", "model": ""}
 
 
 def build_app(db_path=None):
@@ -111,6 +119,10 @@ def build_app(db_path=None):
         status = 503 if isinstance(error, llm.ProviderConfigurationError) else 502
         return JSONResponse({"error": str(error)}, status_code=status)
 
+    @app.exception_handler(llm.ChatClarification)
+    async def clarify(request: Request, error: llm.ChatClarification):
+        return JSONResponse({"error": str(error), "clarification": error.topic}, status_code=422)
+
     @app.exception_handler(ValueError)
     async def invalid(request: Request, error: ValueError):
         return JSONResponse({"error": str(error)}, status_code=422)
@@ -121,7 +133,12 @@ def build_app(db_path=None):
 
     @app.get("/api/health")
     def health():
-        return {"status": "ok"}
+        try:
+            if analytics.database_ready(db):
+                return {"status": "ok"}
+        except SQLAlchemyError:
+            pass
+        return JSONResponse({"status": "unavailable"}, status_code=503)
 
     @app.get("/api/config")
     def config():
@@ -134,7 +151,7 @@ def build_app(db_path=None):
 
     @app.post("/api/report", response_model=Report)
     def manual(body: ToolRequest):
-        return finish(direct_report(db, body.tool, body.arguments, body.context, "direct"))
+        return finish(direct_report(db, body.tool, body.arguments, body.context))
 
     @app.post("/api/chat", response_model=Report)
     def chat(body: ChatRequest):
@@ -142,7 +159,9 @@ def build_app(db_path=None):
         if not question:
             raise ValueError("Введите вопрос.")
         context = analytics.validate_filters(body.context)
-        report = llm.run_chat(db, question, context)
+        report = llm.run_chat(
+            db, question, context, clarifications=[item.model_dump() for item in body.clarifications]
+        )
         return finish(report)
 
     return app

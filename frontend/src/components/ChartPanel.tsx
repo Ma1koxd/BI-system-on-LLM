@@ -1,3 +1,5 @@
+import { seriesSegments } from "../chartSeries";
+import { formatNumber } from "../format";
 import type { Report } from "../types";
 
 interface Props {
@@ -20,15 +22,21 @@ export function ChartPanel({ report, busy, onGrain }: Props) {
   const span = max - min || 1;
   const innerWidth = WIDTH - MARGIN.left - MARGIN.right;
   const innerHeight = HEIGHT - MARGIN.top - MARGIN.bottom;
-  const xAt = (index: number) =>
-    MARGIN.left + (points.length <= 1 ? innerWidth / 2 : (index / (points.length - 1)) * innerWidth);
+  const firstTick = points[0]?.tick ?? 0;
+  const tickSpan = (points.at(-1)?.tick ?? firstTick) - firstTick;
+  const xAt = (tick: number) =>
+    MARGIN.left + (tickSpan ? (tick - firstTick) / tickSpan * innerWidth : innerWidth / 2);
   const yAt = (value: number) => MARGIN.top + innerHeight - ((value - min) / span) * innerHeight;
-
-  const polyline = (key: "actual" | "plan" | "previous") =>
-    points
-      .map((point, index) => (point[key] === null ? null : `${xAt(index)},${yAt(point[key] as number)}`))
-      .filter(Boolean)
-      .join(" ");
+  const step = hourly ? 1 : 12;
+  const tracks = [
+    { key: "previous", label: "Неделей ранее" },
+    { key: "plan", label: hourly ? "Плановая зона" : "План" },
+    { key: "actual", label: "Факт" }
+  ] as const;
+  const plotted = tracks.map(track => ({ ...track, segments: seriesSegments(points, track.key, step) }));
+  const planSegments = plotted.find(track => track.key === "plan")?.segments ?? [];
+  const coordinates = (segment: { tick: number; value: number }[]) =>
+    segment.map(({ tick, value }) => `${xAt(tick)},${yAt(value)}`).join(" ");
 
   const ticks = [0, 0.25, 0.5, 0.75, 1].map(step => min + span * step);
   const labelIndexes = points.length <= 8
@@ -42,12 +50,12 @@ export function ChartPanel({ report, busy, onGrain }: Props) {
           <p className="eyebrow">Динамика</p>
           <h2>{report.metric_label}</h2>
         </div>
-        <div className="segments">
+        <div className="segments" role="group" aria-label="Шаг графика">
           <button type="button" disabled={busy} aria-pressed={!hourly} onClick={() => onGrain("shift")}>
-            По сменам
+            График по сменам
           </button>
           <button type="button" disabled={busy} aria-pressed={hourly} onClick={() => onGrain("hour")}>
-            По часам
+            График по часам
           </button>
         </div>
       </header>
@@ -64,7 +72,7 @@ export function ChartPanel({ report, busy, onGrain }: Props) {
                 className="grid-line"
               />
               <text x={MARGIN.left - 6} y={yAt(tick) + 4} textAnchor="end" className="axis-label">
-                {Math.round(tick)}
+                {formatNumber(tick)}
               </text>
             </g>
           ))}
@@ -72,29 +80,26 @@ export function ChartPanel({ report, busy, onGrain }: Props) {
             point.downtime > 0 ? (
               <circle
                 key={`down-${index}`}
-                cx={xAt(index)}
+                cx={xAt(point.tick)}
                 cy={HEIGHT - MARGIN.bottom + 12}
                 r={3}
                 className="marker downtime"
               />
             ) : null
           )}
-          {polyline("previous") && (
-            <polyline points={polyline("previous")} className="series previous" />
-          )}
-          {polyline("plan") && (
-            <polyline points={polyline("plan")} className="series plan" />
-          )}
-          {polyline("actual") && (
-            <polyline points={polyline("actual")} className="series actual" />
-          )}
-          {points.map((point, index) =>
-            point.actual !== null ? (
-              <circle key={`dot-${index}`} cx={xAt(index)} cy={yAt(point.actual)} r={2.5} className="dot" />
-            ) : null
-          )}
+          {hourly && planSegments.filter(segment => segment.length > 1).map(segment => (
+            <polygon key={segment[0].tick} className="plan-zone"
+              points={`${xAt(segment[0].tick)},${yAt(0)} ${coordinates(segment)} ${xAt(segment[segment.length - 1].tick)},${yAt(0)}`} />
+          ))}
+          {plotted.map(({ key, segments }) => segments.map(segment => {
+            const first = segment[0];
+            return segment.length > 1
+              ? <polyline key={`${key}-${first.tick}`} points={coordinates(segment)} className={`series ${key}`} />
+              : <circle key={`${key}-${first.tick}`} cx={xAt(first.tick)} cy={yAt(first.value)} r={2.5}
+                  className={`series-dot ${key}`} />;
+          }))}
           {labelIndexes.map(index => (
-            <text key={`label-${index}`} x={xAt(index)} y={HEIGHT - 8} textAnchor="middle" className="axis-label">
+            <text key={`label-${index}`} x={xAt(points[index].tick)} y={HEIGHT - 8} textAnchor="middle" className="axis-label">
               {String(points[index].label).replace(" · ", " ")}
             </text>
           ))}
@@ -105,11 +110,11 @@ export function ChartPanel({ report, busy, onGrain }: Props) {
       )}
 
       <div className="legend">
-        <span className="legend-item actual">Факт</span>
-        <span className="legend-item plan">План</span>
-        <span className="legend-item previous">Неделей ранее</span>
+        {plotted.filter(track => track.segments.length > 0).map(track => (
+          <span key={track.key} className={`legend-item ${track.key}`}>{track.label}</span>
+        ))}
         {points.some(point => point.downtime > 0) && (
-          <span className="legend-item downtime">Час с простоем</span>
+          <span className="legend-item downtime">{hourly ? "Час с простоем" : "Смена с простоем"}</span>
         )}
       </div>
 

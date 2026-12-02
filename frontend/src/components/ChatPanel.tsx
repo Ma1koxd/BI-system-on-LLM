@@ -19,20 +19,28 @@ interface Props {
   busy: boolean;
   question: string;
   onQuestion: (value: string) => void;
-  onAsk: (question: string) => void;
+  onAsk: (question: string, followUp?: boolean) => void;
   onReset: () => void;
+  waitingForClarification: boolean;
+  continueReport: boolean;
+  onContinueReport: (value: boolean) => void;
 }
 
-export function ChatPanel({ messages, config, busy, question, onQuestion, onAsk, onReset }: Props) {
+export function ChatPanel({
+  messages, config, busy, question, onQuestion, onAsk, onReset,
+  waitingForClarification, continueReport, onContinueReport
+}: Props) {
   const log = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     log.current?.scrollTo({ top: log.current.scrollHeight });
   }, [messages]);
 
+  const available = config?.mode === "llm";
+  const canSubmit = available && !busy;
   const mode = busy
     ? "Обрабатываю запрос…"
-    : config?.mode === "llm" ? `LLM · ${config.model}` : "Демонстрационный режим";
+    : config?.mode === "llm" ? `LLM · ${config.model}` : "Чат недоступен";
 
   return (
     <aside className="panel chat">
@@ -41,7 +49,7 @@ export function ChatPanel({ messages, config, busy, question, onQuestion, onAsk,
           <h2>BI-ассистент</h2>
           <p className="chat-mode">{mode}</p>
         </div>
-        <button type="button" className="button" disabled={busy} onClick={onReset}>
+        <button type="button" className="button" disabled={busy || messages.length === 0} onClick={onReset}>
           Новый диалог
         </button>
       </header>
@@ -61,11 +69,17 @@ export function ChatPanel({ messages, config, busy, question, onQuestion, onAsk,
         ))}
       </div>
 
-      <div className="chat-foot">
+      {available ? <div className="chat-foot">
+        <label>
+          <input type="checkbox" checked={waitingForClarification || continueReport}
+            disabled={busy || waitingForClarification}
+            onChange={event => onContinueReport(event.target.checked)} />
+          {waitingForClarification ? "Ответ на уточнение" : "Учитывать фильтры текущего отчёта"}
+        </label>
         <p className="prompt-title">Уточнить анализ</p>
         <div className="chips">
           {prompts.map(prompt => (
-            <button key={prompt} type="button" disabled={busy} onClick={() => onAsk(prompt)}>
+            <button key={prompt} type="button" disabled={!canSubmit || waitingForClarification} onClick={() => onAsk(prompt, true)}>
               {shortPrompts[prompt]}
             </button>
           ))}
@@ -74,7 +88,7 @@ export function ChatPanel({ messages, config, busy, question, onQuestion, onAsk,
           className="ask"
           onSubmit={event => {
             event.preventDefault();
-            onAsk(question);
+            if (canSubmit) onAsk(question);
           }}
         >
           <textarea
@@ -83,7 +97,7 @@ export function ChatPanel({ messages, config, busy, question, onQuestion, onAsk,
             onKeyDown={event => {
               if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault();
-                onAsk(question);
+                if (canSubmit) onAsk(question);
               }
             }}
             maxLength={1500}
@@ -91,11 +105,13 @@ export function ChatPanel({ messages, config, busy, question, onQuestion, onAsk,
             placeholder="Спросите о работе цеха…"
             aria-label="Ваш вопрос"
           />
-          <button type="submit" className="button primary" disabled={busy || !question.trim()}>
+          <button type="submit" className="button primary" disabled={!canSubmit || !question.trim()}>
             Отправить
           </button>
         </form>
-      </div>
+      </div> : <p className="note">
+        {config?.mode === "demo" ? "Для чата подключите LLM. Отчёты доступны через фильтры." : "Конфигурация чата недоступна."}
+      </p>}
     </aside>
   );
 }

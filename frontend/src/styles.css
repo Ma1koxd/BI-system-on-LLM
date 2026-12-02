@@ -628,7 +628,16 @@ footer {
   opacity: 0.7;
 }
 
-.chart .dot {
+.chart .plan-zone {
+  fill: var(--muted);
+  opacity: 0.12;
+}
+
+.chart .series-dot {
+  fill: var(--muted);
+}
+
+.chart .series-dot.actual {
   fill: var(--fg);
 }
 
@@ -711,4 +720,12 @@ footer {
   .segments {
     align-self: flex-start;
   }
+}
+
+.report-summary {
+  padding: 18px;
+}
+
+.report-summary p {
+  margin-top: 8px;
 }

@@ -32,7 +32,7 @@ export function FiltersBar({ report, busy, onLine, onCount, onReset }: Props) {
     filters && filters.top > 0 ? `Топ-${filters.top}` : "",
     filters?.compare === "week" ? "Сравнение с прошлой неделей" : "",
     filters && filters.offset > 0 ? "Неделей ранее" : "",
-    filters && filters.tool === "downtime_events" && filters.min > 0
+    filters && filters.basis === "downtime_events" && filters.min > 0
       ? `Простой > ${filters.min} мин`
       : ""
   ].filter(Boolean);

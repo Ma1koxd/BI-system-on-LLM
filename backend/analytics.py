@@ -120,11 +120,16 @@ def _seed_rows():
                 }
 
 
-def _load_df(db_path):
+
+def database_ready(db_path):
+    if not db_path.is_file():
+        return False
     engine = engine_for(db_path)
-    df = pd.read_sql_table("production", engine)
-    engine.dispose()
-    return df
+    try:
+        with engine.connect() as conn:
+            return conn.scalar(select(Production.tick).limit(1)) is not None
+    finally:
+        engine.dispose()
 
 
 def _clean(value):
@@ -190,10 +195,26 @@ ARGUMENTS = {
     "offset": {**integer(0, 1), "description": "1 сдвигает окно выборки на 7 дней назад"},
     "compare": enum("plan", "week"), "lag": {"type": "boolean"},
 }
+SCOPE_ARGUMENTS = ("count", "since", "until", "line", "machine", "shift", "status", "offset")
+TOOL_ARGUMENTS = {
+    "shift_summary": ("view", "metric", "defect", "grain"),
+    "plan_shortfalls": ("view", "metric", "defect", "grain", "threshold", "top"),
+    "hourly_output": ("metric", "defect"),
+    "machine_ranking": ("metric", "defect", "grain", "top"),
+    "compare_week": ("view", "metric", "defect", "grain", "threshold", "top", "min"),
+    "downtime_events": ("defect", "grain", "min"),
+    "defect_breakdown": ("defect", "grain"),
+    "equipment_load": ("view", "grain"),
+}
+
 TOOLS = [
     {"type": "function", "function": {
         "name": name, "description": description,
-        "parameters": {"type": "object", "properties": ARGUMENTS, "additionalProperties": False},
+        "parameters": {
+            "type": "object",
+            "properties": {key: ARGUMENTS[key] for key in (*SCOPE_ARGUMENTS, *TOOL_ARGUMENTS[name])},
+            "additionalProperties": False,
+        },
     }}
     for name, description in TOOL_DESCRIPTIONS.items()
 ]
@@ -244,78 +265,98 @@ def _resolve(name, args, previous, defaults):
     return validate_filters(q)
 
 
-def _scope_df(df, q):
+
+def _read_scope(db_path, q):
+    engine = engine_for(db_path)
+    try:
+        with engine.connect() as conn:
+            current = pd.read_sql(_scope_query(conn, q), conn)
+            if q["compare"] != "week":
+                return current
+            prior = pd.read_sql(_scope_query(conn, q, weeks_ago=1), conn)
+    finally:
+        engine.dispose()
+
+    prior = prior.rename(columns={key: f"p_{key}" for key in prior if key != "machine"})
+    prior["tick"] = prior["p_tick"] + 168
+    scoped = current.merge(prior, on=["tick", "machine"], how="left", validate="one_to_one")
+    scoped["has_prior"] = scoped["p_good"].notna()
+    return scoped
+
+
+def _scope_query(conn, q, weeks_ago=0):
+    offset = q["offset"] + weeks_ago
+    stmt = select(Production)
     if q["since"] or q["until"]:
         if q["since"]:
             midnight = datetime.combine(date.fromisoformat(q["since"]), time.min)
-            tick_min = (midnight - START) // timedelta(hours=1) - 168 * q["offset"]
-            df = df[df["tick"] >= tick_min]
+            tick_min = (midnight - START) // timedelta(hours=1) - 168 * offset
+            stmt = stmt.where(Production.tick >= tick_min)
         if q["until"]:
             midnight = datetime.combine(date.fromisoformat(q["until"]), time.min)
-            tick_max = (midnight - START) // timedelta(hours=1) + 24 - 168 * q["offset"]
-            df = df[df["tick"] < tick_max]
+            tick_max = (midnight - START) // timedelta(hours=1) + 24 - 168 * offset
+            stmt = stmt.where(Production.tick < tick_max)
     else:
-        last = int(df["shift_id"].max()) if not df.empty else -1
-        end = last - 14 * q["offset"]
-        df = df[(df["shift_id"] >= end - q["count"] + 1) & (df["shift_id"] <= end)]
+        last = conn.scalar(select(func.max(Production.shift_id)))
+        end = (last if last is not None else -1) - 14 * offset
+        stmt = stmt.where(Production.shift_id.between(end - q["count"] + 1, end))
     for key in ("line", "machine", "shift", "status"):
         if q[key] != ALL:
-            df = df[df[key] == q[key]]
-    return df.copy()
+            stmt = stmt.where(getattr(Production, key) == q[key])
+    return stmt
 
 
 def _selected_defect(q):
     return DEFECTS.get(q["defect"], "bad")
 
 
+
+def _event_minutes(down, q):
+    return down.where(down > q["min"], 0)
+
+
+def _calculate_metrics(good, plan, bad, all_bad, total_down, n, ticks):
+    produced = good + all_bad
+    return {
+        "rate": 100.0 * bad / produced.where(produced > 0),
+        "load": 100.0 * (n * 60 - total_down) / (n * 60).where(n > 0),
+        "deviation": 100.0 * (good - plan) / plan.where(plan != 0),
+        "average": good / ticks.where(ticks > 0),
+    }
+
+
 def _aggregate(df, q, dims, use_prior=False, for_events=False):
+    prefix = "p_" if use_prior else ""
+    if use_prior and not df.empty:
+        complete = df.groupby(list(dims))["has_prior"].transform("all")
+        df = df[complete]
     if df.empty:
-        cols = list(dims) + ["good", "plan", "bad", "down", "n", "distinct_ticks",
-                             "rate", "load", "deviation", "average"]
-        return pd.DataFrame(columns=cols)
-    defect_col = _selected_defect(q)
-    is_defect = defect_col in ("size_bad", "surface_bad", "shape_bad")
-    work = df.copy()
-    min_threshold = q["min"] if for_events else None
-    if use_prior:
-        work["g_good"] = work["p_good"]
-        work["g_plan"] = work["p_plan"]
-        work["g_bad"] = work[f"p_{defect_col}"] if is_defect else work["p_bad"]
-        work["g_down"] = work["p_down"]
-        if min_threshold is not None:
-            work["g_down"] = work["g_down"].where(work["g_down"] > min_threshold, 0)
-        work["g_tick"] = work["p_tick"]
-        work["_has_prior"] = work["p_good"].notna()
-        group_ok = work.groupby(list(dims))["_has_prior"].transform("all")
-        work = work[group_ok].copy()
-    else:
-        work["g_good"] = work["good"]
-        work["g_plan"] = work["plan"]
-        work["g_bad"] = work[defect_col] if is_defect else work["bad"]
-        work["g_down"] = work["down"]
-        if min_threshold is not None:
-            work["g_down"] = work["g_down"].where(work["g_down"] > min_threshold, 0)
-        work["g_tick"] = work["tick"]
-    agg = work.groupby(list(dims), dropna=False, as_index=False).agg(
-        good=("g_good", "sum"),
-        plan=("g_plan", "sum"),
-        bad=("g_bad", "sum"),
-        down=("g_down", "sum"),
-        n=("tick", "size"),
-        distinct_ticks=("g_tick", "nunique"),
+        return pd.DataFrame(columns=[*dims, "good", "plan", "bad", "down",
+                                     "rate", "load", "deviation", "average"])
+    work = df.assign(
+        g_down=_event_minutes(df[f"{prefix}down"], q) if for_events else df[f"{prefix}down"]
     )
-    agg["rate"] = np.where(agg["good"] + agg["bad"] > 0,
-                           100.0 * agg["bad"] / (agg["good"] + agg["bad"]), np.nan)
-    agg["load"] = np.where(agg["n"] > 0, 100.0 * (agg["n"] * 60 - agg["down"]) / (agg["n"] * 60), np.nan)
-    agg["deviation"] = np.where(agg["plan"] != 0, 100.0 * (agg["good"] - agg["plan"]) / agg["plan"], np.nan)
-    agg["average"] = np.where(agg["distinct_ticks"] > 0, agg["good"] / agg["distinct_ticks"], np.nan)
+    agg = work.groupby(list(dims), dropna=False, as_index=False).agg(
+        good=(f"{prefix}good", "sum"),
+        plan=(f"{prefix}plan", "sum"),
+        bad=(f"{prefix}{_selected_defect(q)}", "sum"),
+        all_bad=(f"{prefix}bad", "sum"),
+        down=("g_down", "sum"),
+        total_down=(f"{prefix}down", "sum"),
+        n=("tick", "size"),
+        distinct_ticks=(f"{prefix}tick", "nunique"),
+    )
+    agg = agg.assign(**_calculate_metrics(
+        agg["good"], agg["plan"], agg["bad"], agg["all_bad"],
+        agg["total_down"], agg["n"], agg["distinct_ticks"]
+    ))
     return agg
 
 
 def _restrict_df(df, q, dims):
     if not q["lag"] and not q["top"]:
         return df
-    g = _aggregate(df, q, dims)
+    g = _aggregate(df, q, dims, for_events=q["basis"] == "downtime_events")
     field = METRICS[q["metric"]][0]
     if q["lag"]:
         g = g[g["deviation"].notna() & (g["deviation"] < 0) & (g["deviation"] <= -q["threshold"])]
@@ -357,6 +398,7 @@ def _series(df, q):
         key = tuple(r[d] for d in dims)
         out.append({
             "label": _label(r.to_dict(), dims),
+            "tick": int(r[dims[0]]) * (12 if q["grain"] == "shift" else 1),
             "actual": _clean(r[field]),
             "plan": _clean(r["plan"]) if q["metric"] == "output" else None,
             "previous": _clean(prior_map.get(key)),
@@ -390,16 +432,9 @@ def _metrics_table(df, q, dims):
         columns.append(col(field, label, unit))
     deltas = {}
     if "tick" in dims:
-        hg = _aggregate(df, q, ["tick"], for_events=events)
-        hourly = dict(zip(hg["tick"], hg[field]))
-        sorted_ticks = sorted(hourly)
-        prev = None
-        for t in sorted_ticks:
-            if prev is not None and t == prev + 1:
-                deltas[t] = hourly[t] - hourly[prev]
-            else:
-                deltas[t] = None
-            prev = t
+        hourly = g.sort_values("tick").set_index("tick")[field]
+        consecutive = hourly.index.to_series().diff().eq(1)
+        deltas = hourly.diff().where(consecutive).to_dict()
     prior_map = {}
     if q["compare"] == "week":
         pg = _aggregate(df, q, dims, use_prior=True, for_events=events)
@@ -437,29 +472,32 @@ def _metrics_table(df, q, dims):
     return {"columns": columns, "rows": [{c["key"]: row.get(c["key"]) for c in columns} for row in rows]}
 
 
+
+def _percentage(part, total):
+    return 100.0 * part / total if total else None
+
+
 def _defect_table(df, q):
     columns = [col("reason", "Причина брака"), col("bad", "Брак", "шт."), col("rate", "Доля всего выпуска", "%")]
     weekly = q["compare"] == "week"
     if weekly:
-        columns = columns + [col("previous", "Доля неделей ранее", "%"), col("difference", "Изменение", "п.п.")]
+        columns += [col("previous", "Доля неделей ранее", "%"), col("difference", "Изменение", "п.п.")]
+    if df.empty:
+        return {"columns": columns, "rows": []}
+
+    produced = int(df["good"].sum() + df["bad"].sum())
+    prior_complete = weekly and bool(df["has_prior"].all())
+    prior_produced = int(df["p_good"].sum() + df["p_bad"].sum()) if prior_complete else 0
     rows = []
-    for reason in DEFECTS:
+    for reason, field in DEFECTS.items():
         if q["defect"] not in (ALL, reason):
             continue
-        cname = DEFECTS[reason]
-        good = int(df["good"].sum()) if not df.empty else 0
-        bad = int(df[cname].sum()) if not df.empty else 0
-        rate = (100.0 * bad / (good + bad)) if (good + bad) else None
-        row = {"reason": reason, "bad": bad, "rate": _clean(rate)}
+        bad = int(df[field].sum())
+        rate = _percentage(bad, produced)
+        row = {"reason": reason, "bad": bad, "rate": rate}
         if weekly:
-            if (not df.empty) and "has_prior" in df.columns and bool(df["has_prior"].all()):
-                p_good = int(df["p_good"].sum())
-                p_bad = int(df[f"p_{cname}"].sum())
-                p_rate = (100.0 * p_bad / (p_good + p_bad)) if (p_good + p_bad) else None
-            else:
-                p_rate = None
-            row["previous"] = _clean(p_rate)
-            row["difference"] = _clean(rate - p_rate) if (rate is not None and p_rate is not None) else None
+            prior = _percentage(int(df[f"p_{field}"].sum()), prior_produced) if prior_complete else None
+            row.update(previous=prior, difference=rate - prior if rate is not None and prior is not None else None)
         rows.append(row)
     rows.sort(key=lambda r: -r["bad"])
     return {"columns": columns, "rows": rows}
@@ -468,30 +506,47 @@ def _defect_table(df, q):
 def _events_table(df, q):
     columns = [col("started_at", "Начало"), col("ended_at", "Окончание"), col("line", "Линия"),
                col("machine", "Станок"), col("down", "Простой", "мин"), col("reason", "Причина"),
-               col("rate", "Брак на линии за час", "%")]
-    defect_col = _selected_defect(q)
-    is_defect = defect_col in ("size_bad", "surface_bad", "shape_bad")
-    bad_col = defect_col if is_defect else "bad"
-    if not df.empty:
-        groups = df.groupby(["tick", "line"], as_index=False).agg(
-            good=("good", "sum"),
-            bad=(bad_col, "sum"),
-        )
-        groups["rate"] = np.where(groups["good"] + groups["bad"] > 0,
-                                 100.0 * groups["bad"] / (groups["good"] + groups["bad"]), np.nan)
-        rate_map = dict(zip(zip(groups["tick"], groups["line"]), groups["rate"]))
+               col("rate", "Доля брака за час по выборке линии", "%")]
+    weekly = q["compare"] == "week"
+    if weekly:
+        columns += [
+            col("prior_start", "Начало неделей ранее"), col("prior_end", "Окончание неделей ранее"),
+            col("previous", "Простой неделей ранее", "мин"), col("prior_reason", "Причина неделей ранее"),
+            col("difference", "Изменение простоя", "мин"),
+        ]
+    if df.empty:
+        return {"columns": columns, "rows": []}
+
+    groups = _aggregate(df, q, ["tick", "line"])
+    rates = groups.set_index(["tick", "line"])["rate"].to_dict()
+    current_minutes = _event_minutes(df["down"], q)
+    selected = df.assign(event_minutes=current_minutes)
+    if weekly:
+        prior_minutes = _event_minutes(df["p_down"], q).where(df["has_prior"])
+        selected = selected.assign(prior_minutes=prior_minutes)
+        selected = selected[(current_minutes > 0) | (prior_minutes > 0)]
     else:
-        rate_map = {}
-    sub = df[df["down"] > q["min"]].copy() if not df.empty else df
-    sub = sub.sort_values(["down", "tick", "machine"], ascending=[False, False, True])
+        selected = selected[current_minutes > 0]
+    selected = selected.sort_values(["event_minutes", "tick", "machine"], ascending=[False, False, True])
     rows = []
-    for _, r in sub.iterrows():
-        rows.append({
-            "started_at": r["started_at"], "ended_at": r["ended_at"],
-            "line": r["line"], "machine": r["machine"],
-            "down": _clean(r["down"]), "reason": r["reason"],
-            "rate": _clean(rate_map.get((r["tick"], r["line"]))),
-        })
+    for _, r in selected.iterrows():
+        down = int(r["event_minutes"])
+        row = {
+            "started_at": r["started_at"] if down else None,
+            "ended_at": r["ended_at"] if down else None,
+            "line": r["line"], "machine": r["machine"], "down": down,
+            "reason": r["reason"] if down else None,
+            "rate": _clean(rates[(r["tick"], r["line"])]),
+        }
+        if weekly:
+            previous = int(r["prior_minutes"]) if r["has_prior"] else None
+            row.update(
+                prior_start=r["p_started_at"] if previous else None,
+                prior_end=r["p_ended_at"] if previous else None,
+                previous=previous, prior_reason=r["p_reason"] if previous else None,
+                difference=down - previous if previous is not None else None,
+            )
+        rows.append(row)
     return {"columns": columns, "rows": rows}
 
 
@@ -520,8 +575,6 @@ def _facts(q, table, kpi, historical_kpi):
     if q["compare"] == "week":
         field, label, unit = METRICS[q["metric"]]
         value = kpi[field]
-        if basis == "downtime_events":
-            value = sum(row["down"] for row in rows if row["down"] is not None)
         suffix = "" if unit.endswith(".") else "."
         fact = f"{label} за выбранный период: {_number(value)} {unit}{suffix}"
         if not historical_kpi or historical_kpi.get(field) is None or value is None:
@@ -554,79 +607,35 @@ def _facts(q, table, kpi, historical_kpi):
             f"Доля брака: {_number(kpi['rate'])} %. Простои: {kpi['down']} машино-минут. Средний выпуск за час: {_number(kpi['average'])} шт."], "Изучите часы с отклонениями и проверьте соответствующие записи журнала простоев."
 
 
-def _overall_kpi(df, q):
-    defect_col = _selected_defect(q)
-    is_defect = defect_col in ("size_bad", "surface_bad", "shape_bad")
-    if df.empty:
-        good = plan = bad = down = 0
-        n = distinct = 0
-    else:
-        good = int(df["good"].sum())
-        plan = int(df["plan"].sum())
-        bad = int(df[defect_col].sum()) if is_defect else int(df["bad"].sum())
-        down = int(df["down"].sum())
-        n = len(df)
-        distinct = int(df["tick"].nunique())
-    rate = (100.0 * bad / (good + bad)) if (good + bad) else None
-    load = (100.0 * (n * 60 - down) / (n * 60)) if n else None
-    deviation = (100.0 * (good - plan) / plan) if plan else None
-    average = (1.0 * good / distinct) if distinct else None
-    return {"good": good, "plan": plan, "bad": bad, "rate": rate, "down": down,
-            "load": load, "deviation": deviation, "average": average}
 
-
-def _overall_prior_kpi(df, q):
-    if df.empty or "has_prior" not in df.columns or not bool(df["has_prior"].all()):
-        return None
-    defect_col = _selected_defect(q)
-    is_defect = defect_col in ("size_bad", "surface_bad", "shape_bad")
-    good = int(df["p_good"].sum())
-    plan = int(df["p_plan"].sum())
-    bad = int(df[f"p_{defect_col}"].sum()) if is_defect else int(df["p_bad"].sum())
-    down = int(df["p_down"].sum())
+def _overall_kpi(df, q, *, previous=False):
+    prefix = "p_" if previous else ""
+    good = int(df[f"{prefix}good"].sum())
+    plan = int(df[f"{prefix}plan"].sum())
+    bad = int(df[f"{prefix}{_selected_defect(q)}"].sum())
+    produced = good + int(df[f"{prefix}bad"].sum())
+    downtime = df[f"{prefix}down"]
+    total_down = int(downtime.sum())
+    down = int(_event_minutes(downtime, q).sum()) if q["basis"] == "downtime_events" else total_down
     n = len(df)
-    distinct = int(df["p_tick"].nunique())
-    field = METRICS[q["metric"]][0]
-    rate = (100.0 * bad / (good + bad)) if (good + bad) else None
-    load = (100.0 * (n * 60 - down) / (n * 60)) if n else None
-    deviation = (100.0 * (good - plan) / plan) if plan else None
-    average = (1.0 * good / distinct) if distinct else None
-    metric_map = {"good": good, "plan": plan, "bad": bad, "rate": rate, "down": down,
-                  "load": load, "deviation": deviation, "average": average}
-    result = {"good": good, "plan": plan, "bad": bad, "rate": rate, "down": down,
-              "load": load, "deviation": deviation, "average": average}
-    result[field] = metric_map.get(field, result.get(field))
-    return result
+    distinct = df[f"{prefix}tick"].nunique()
+    return {
+        "good": good, "plan": plan, "bad": bad, "down": down,
+        "rate": _percentage(bad, produced), "load": _percentage(n * 60 - total_down, n * 60),
+        "deviation": _percentage(good - plan, plan), "average": good / distinct if distinct else None,
+    }
 
 
 def _analyze(db_path, name, arguments, previous_filters, **defaults):
     q = _resolve(name, {} if arguments is None else arguments, previous_filters, defaults)
     basis = q["basis"]
     dims = list(GROUPS["hour" if basis == "hourly_output" else q["view"]])
-    df = _load_df(db_path)
-    scoped = _scope_df(df, q)
-    if q["compare"] == "week":
-        prior = df[["tick", "machine", "status", "good", "plan", "bad",
-                    "size_bad", "surface_bad", "shape_bad", "down"]].copy()
-        prior = prior.rename(columns={
-            "tick": "p_tick", "status": "p_status", "good": "p_good",
-            "plan": "p_plan", "bad": "p_bad", "size_bad": "p_size_bad",
-            "surface_bad": "p_surface_bad", "shape_bad": "p_shape_bad", "down": "p_down",
-        })
-        prior["tick"] = prior["p_tick"] + 168
-        scoped = scoped.merge(prior, on=["tick", "machine"], how="left")
-        if q["status"] != ALL:
-            mask = scoped["p_status"] == q["status"]
-            pcols = [c for c in scoped.columns if c.startswith("p_")]
-            scoped.loc[~mask, pcols] = np.nan
-        scoped["has_prior"] = scoped["p_good"].notna()
-    scoped = _restrict_df(scoped, q, dims)
+    scoped = _restrict_df(_read_scope(db_path, q), q, dims)
     kpi = _overall_kpi(scoped, q)
     historical_kpi = None
-    if q["compare"] == "week":
-        if (not scoped.empty) and bool(scoped["has_prior"].all()):
-            historical_kpi = _overall_prior_kpi(scoped, q)
-    if basis == "downtime_events" and q["compare"] != "week":
+    if q["compare"] == "week" and not scoped.empty and bool(scoped["has_prior"].all()):
+        historical_kpi = _overall_kpi(scoped, q, previous=True)
+    if basis == "downtime_events":
         table = _events_table(scoped, q)
     elif basis == "defect_breakdown":
         table = _defect_table(scoped, q)
