@@ -80,7 +80,7 @@ export function TablePanel({ report }: Props) {
                 {columns.map(column => {
                   const value = row[column.key];
                   const tone = column.key === "deviation" && typeof value === "number"
-                    ? value <= -10 ? "bad" : value >= 0 ? "good" : ""
+                    ? value < 0 && value <= -report.filters.threshold ? "bad" : value >= 0 ? "good" : ""
                     : "";
                   return (
                     <td key={column.key} className={tone}>

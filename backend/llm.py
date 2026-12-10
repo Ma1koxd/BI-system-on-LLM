@@ -3,17 +3,16 @@ import logging
 import os
 from urllib.parse import urlsplit
 
+from openai import APIConnectionError, APIStatusError, OpenAI, OpenAIError
+
+from analytics import SCOPE_ARGUMENTS, TOOL_ARGUMENTS, TOOLS, execute_tool, validate_filters
+
 logger = logging.getLogger("takt.llm")
 logger.setLevel(logging.INFO)
 if not logger.handlers:
     _handler = logging.StreamHandler()
     _handler.setFormatter(logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s"))
     logger.addHandler(_handler)
-DEBUG = os.getenv("LLM_DEBUG", "").lower() in {"1", "true", "yes", "on"}
-
-from openai import APIConnectionError, APIStatusError, OpenAI, OpenAIError
-
-from analytics import TOOLS, execute_tool, validate_filters
 
 
 class ProviderError(RuntimeError):
@@ -25,7 +24,9 @@ class ProviderConfigurationError(ProviderError):
 
 
 class ChatClarification(ValueError):
-    pass
+    def __init__(self, topic):
+        self.topic = topic
+        super().__init__(CLARIFY[topic])
 
 
 def _settings():
@@ -84,6 +85,8 @@ INSTRUCTIONS = """Ты аналитик цеха. Выбери одну функ
 2026 в 08:00 местного времени. Участки А и Б обозначают соответствующие линии.
 Неизвестный объект, неподдерживаемую метрику или незнакомый производственный
 участок уточни через request_clarification. Храни исходный смысл вопроса.
+Если передан список clarifications, используй ответы вместе с исходным вопросом.
+Каждый ответ относится к указанной теме уточнения.
 Запрос об отстающих сменах и их браке решается одним вызовом plan_shortfalls;
 «только ночные» уточняет текущий отчёт; сравнение с предыдущей неделей вызывает
 compare_week с сохранением выборки; порог длительности относится к отдельному
@@ -110,20 +113,13 @@ def _completion(client, common, messages, **options):
     candidates = [common]
     if common.get("extra_body", {}).get("provider", {}).get("require_parameters"):
         candidates.append({key: value for key, value in common.items() if key != "extra_body"})
-    last_error = None
-    logger.info("llm request: model=%s tools=%d options=%s candidates=%d",
+    logger.debug("llm request: model=%s tools=%d options=%s candidates=%d",
                 common.get("model"), len(common.get("tools", [])), sorted(options), len(candidates))
-    if DEBUG:
-        logger.debug("messages=%s", json.dumps(messages, ensure_ascii=False)[:4000])
     for candidate in candidates:
         try:
             result = client.chat.completions.create(messages=messages, **candidate, **options)
         except APIStatusError as error:
-            last_error = error
-            logger.warning("llm http %s: %s", error.status_code, getattr(error, "body", None) or str(error)[:300])
-            if error.status_code == 404 and candidate is not candidates[-1]:
-                continue
-            last_error = error
+            logger.warning("llm http %s", error.status_code)
             if error.status_code == 404 and candidate is not candidates[-1]:
                 continue
             status = error.status_code
@@ -144,16 +140,11 @@ def _completion(client, common, messages, **options):
             logger.warning("llm empty choices")
             raise ProviderError("LLM-провайдер вернул пустой ответ.")
         choice = result.choices[0]
-        logger.info("llm response: finish=%s tool_calls=%d content=%r",
-                    choice.finish_reason,
-                    len(choice.message.tool_calls or []),
-                    (choice.message.content or "")[:120])
+        logger.debug("llm response: finish=%s tool_calls=%d",
+                     choice.finish_reason, len(choice.message.tool_calls or []))
         if choice.finish_reason in {"length", "content_filter"} or getattr(choice.message, "refusal", None):
             raise ProviderError("Провайдер прервал формирование ответа. Попробуйте уточнить вопрос.")
         return choice.message
-    if last_error is not None:
-        status = last_error.status_code
-        raise ProviderError(f"Ошибка LLM-провайдера (HTTP {status}). Проверьте адрес API, имя модели и поддержку tools и json_schema.") from last_error
     raise ProviderError("LLM-провайдер вернул пустой ответ.")
 
 
@@ -174,10 +165,13 @@ def _resolve_ids(selection, catalog):
     return [catalog[item] for item in dict.fromkeys(selection)]
 
 
-def _analyze(client, db_path, question, context, model, router):
+def _analyze(client, db_path, question, context, model, router, clarifications):
+    request = {"question": question, "context": context}
+    if clarifications:
+        request["clarifications"] = clarifications
     messages = [
         {"role": "system", "content": INSTRUCTIONS},
-        {"role": "user", "content": json.dumps({"question": question, "context": context}, ensure_ascii=False)},
+        {"role": "user", "content": json.dumps(request, ensure_ascii=False)},
     ]
     common = {"model": model, "tools": [*TOOLS, CLARIFY_TOOL]}
     if router:
@@ -189,15 +183,20 @@ def _analyze(client, db_path, question, context, model, router):
     call = calls[0]
     name = call.function.name
     args = _json_object(call.function.arguments, "аргументы функции")
-    logger.info("llm selected tool: %s args=%s", name, args)
     if name == "request_clarification":
         topic = args.get("topic")
         if set(args) != {"topic"} or not isinstance(topic, str) or topic not in CLARIFY:
             raise ProviderError("Некорректные параметры запроса уточнения.")
-        raise ChatClarification(CLARIFY[topic])
-    if not any(tool["function"]["name"] == name for tool in TOOLS):
+        raise ChatClarification(topic)
+    if name not in TOOL_ARGUMENTS:
         raise ProviderError("Модель выбрала неизвестную расчётную функцию.")
-    report = execute_tool(db_path, name, args, context)
+    if not args.keys() <= set((*SCOPE_ARGUMENTS, *TOOL_ARGUMENTS[name])):
+        raise ProviderError("Модель передала параметры, которые не поддерживает расчётная функция.")
+    logger.debug("llm selected tool: %s", name)
+    try:
+        report = execute_tool(db_path, name, args, context)
+    except ValueError as error:
+        raise ProviderError("Модель вернула недопустимые параметры отчёта. Уточните вопрос.") from error
 
     facts = {f"F{i}": fact for i, fact in enumerate(report["facts"], 1)}
     tips = {"R1": report["recommendation"]}
@@ -236,14 +235,16 @@ def _analyze(client, db_path, question, context, model, router):
     }
 
 
-def run_chat(db_path, question, context=None, *, client=None):
+def run_chat(db_path, question, context=None, *, client=None, clarifications=()):
     if not isinstance(question, str) or not question.strip() or len(question) > 1500:
         raise ValueError("Введите вопрос длиной от 1 до 1500 символов.")
     filters = validate_filters({} if context is None else context)
     base_url, model, api_key, router = _settings()
+    debug = os.getenv("LLM_DEBUG", "").lower() in {"1", "true", "yes", "on"}
+    logger.setLevel(logging.DEBUG if debug else logging.INFO)
     if client is not None:
-        return _analyze(client, db_path, question.strip(), filters, model, router)
+        return _analyze(client, db_path, question.strip(), filters, model, router, clarifications)
     if not api_key:
         raise ProviderConfigurationError("Для чата задайте ключ LLM_API_KEY в настройках сервера.")
     with OpenAI(api_key=api_key, base_url=base_url, timeout=60.0, max_retries=1) as api:
-        return _analyze(api, db_path, question.strip(), filters, model, router)
+        return _analyze(api, db_path, question.strip(), filters, model, router, clarifications)

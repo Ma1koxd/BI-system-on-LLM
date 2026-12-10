@@ -1,6 +1,21 @@
-import type { Config, Report } from "./types";
+import type { ZodMiniType } from "zod/mini";
+import { z } from "zod/mini";
+import { clarificationTopicSchema, configSchema, reportSchema } from "./types";
+import type { ChatRequest, ClarificationTopic } from "./types";
 
-async function request<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+export class ClarificationRequired extends Error {
+  constructor(message: string, readonly topic: ClarificationTopic) {
+    super(message);
+  }
+}
+
+const errorSchema = z.object({
+  error: z.optional(z.string()),
+  detail: z.optional(z.string()),
+  clarification: z.optional(clarificationTopicSchema)
+});
+
+async function request<T>(path: string, schema: ZodMiniType<T>, body?: unknown, signal?: AbortSignal): Promise<T> {
   let response: Response;
   try {
     response = await fetch(path, {
@@ -15,19 +30,24 @@ async function request<T>(path: string, body?: unknown, signal?: AbortSignal): P
   }
 
   const data: unknown = await response.json().catch(() => null);
-  if (!response.ok || data === null || typeof data !== "object") {
-    const payload = data as { error?: string; detail?: string } | null;
-    const message = payload?.error ?? payload?.detail;
-    throw new Error(typeof message === "string" ? message : `Ошибка сервера (${response.status}).`);
+  if (!response.ok) {
+    const payload = errorSchema.safeParse(data);
+    const message = payload.data?.error ?? payload.data?.detail ?? `Ошибка сервера (${response.status}).`;
+    if (response.status === 422 && payload.data?.clarification) {
+      throw new ClarificationRequired(message, payload.data.clarification);
+    }
+    throw new Error(message);
   }
-  return data as T;
+  const parsed = schema.safeParse(data);
+  if (!parsed.success) throw new Error("Сервер вернул отчёт или настройки в неизвестном формате.");
+  return parsed.data;
 }
 
 export const getConfig = (signal?: AbortSignal) =>
-  request<Config>("/api/config", undefined, signal);
+  request("/api/config", configSchema, undefined, signal);
 
-export const ask = (question: string, context: object, signal?: AbortSignal) =>
-  request<Report>("/api/chat", { question, context }, signal);
+export const ask = (body: ChatRequest, signal?: AbortSignal) =>
+  request("/api/chat", reportSchema, body, signal);
 
 export const buildReport = (tool: string, args: object, context: object, signal?: AbortSignal) =>
-  request<Report>("/api/report", { tool, arguments: args, context }, signal);
+  request("/api/report", reportSchema, { tool, arguments: args, context }, signal);

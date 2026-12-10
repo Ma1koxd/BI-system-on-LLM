@@ -44,9 +44,10 @@ interface Props {
   kpis: Kpis;
   busy: boolean;
   onSelect: (key: string) => void;
+  downtimeThreshold: number;
 }
 
-export function KpiGrid({ kpis, busy, onSelect }: Props) {
+export function KpiGrid({ kpis, busy, onSelect, downtimeThreshold }: Props) {
   return (
     <section className="kpis" aria-label="Ключевые показатели">
       {metrics.map(metric => (
@@ -62,7 +63,7 @@ export function KpiGrid({ kpis, busy, onSelect }: Props) {
             {formatNumber(kpis[metric.field])}
             <small>{metric.unit}</small>
           </span>
-          <span className="kpi-note">{metric.note(kpis)}</span>
+          <span className="kpi-note">{metric.key === "down" && downtimeThreshold > 0 ? `События > ${downtimeThreshold} мин` : metric.note(kpis)}</span>
         </button>
       ))}
     </section>

@@ -1,4 +1,3 @@
-import base64
 import os
 import sqlite3
 import sys
@@ -12,6 +11,7 @@ from httpx import ASGITransport, AsyncClient
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
 import analytics
+import llm
 from app import build_app
 
 
@@ -29,17 +29,12 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.http = await self.enterAsyncContext(AsyncClient(transport=ASGITransport(app=app),
                                                              base_url="http://test"))
 
-    async def ask(self, question, context=None):
-        r = await self.http.post("/api/chat", json={"question": question, "context": context or {}})
-        self.assertEqual(r.status_code, 200, r.text[:250])
-        return r.json()
-
     async def report(self, tool, arguments=None, context=None):
         r = await self.http.post("/api/report", json={"tool": tool, "arguments": arguments or {}, "context": context or {}})
         self.assertEqual(r.status_code, 200, r.text[:250])
         return r.json()
 
-    async def test_all_tools_produce_consistent_json_tables_and_png(self):
+    async def test_all_tools_produce_consistent_json_tables_and_series(self):
         for spec in analytics.TOOLS:
             name = spec["function"]["name"]
             with self.subTest(name=name):
@@ -79,6 +74,61 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(rows), 24)
         self.assertIsNone(rows[0]["hour_change"])
         self.assertEqual(rows[1]["hour_change"], rows[1]["good"] - rows[0]["good"])
+
+    async def test_selected_defect_uses_total_production_in_both_periods(self):
+        filters = {"defect": "Размер"}
+        all_defects = await self.report("shift_summary", {"compare": "week"})
+        current = await self.report("defect_breakdown", filters)
+        weekly = await self.report("compare_week", context=current["filters"])
+        row = weekly["table"]["rows"][0]
+        self.assertAlmostEqual(row["rate"], 100 * 273 / (6658 + 406))
+        self.assertAlmostEqual(weekly["kpis"]["rate"], row["rate"])
+        with sqlite3.connect(self.db) as conn:
+            size, produced = conn.execute(
+                "SELECT SUM(size_bad), SUM(good + bad) FROM production WHERE shift_id BETWEEN 23 AND 27"
+            ).fetchone()
+        self.assertAlmostEqual(row["previous"], 100 * size / produced)
+        self.assertAlmostEqual(sum(item["rate"] for item in
+            (await self.report("defect_breakdown"))["table"]["rows"]), all_defects["kpis"]["rate"])
+        empty = await self.report("defect_breakdown", {"since": "2030-01-01", "compare": "week"})
+        self.assertEqual(empty["table"]["rows"], [])
+        self.assertEqual(empty["series"], [])
+        self.assertIn("записей нет", empty["summary"])
+
+    async def test_downtime_threshold_matches_across_output_and_keeps_journal(self):
+        current = await self.report("downtime_events", {"min": 30})
+        weekly = await self.report("compare_week", context=current["filters"])
+        for report in (current, weekly):
+            self.assertEqual(report["kpis"]["down"], 338)
+            self.assertEqual(sum(row["down"] for row in report["table"]["rows"]), 338)
+            self.assertEqual(sum(point["actual"] for point in report["series"]), 338)
+        self.assertEqual(sum(point["previous"] for point in weekly["series"]), 73)
+        self.assertEqual(sum(row["previous"] for row in weekly["table"]["rows"]), 73)
+        self.assertIn("Неделей ранее: 73 мин.", weekly["summary"])
+        self.assertTrue(all(row["reason"] for row in weekly["table"]["rows"] if row["down"]))
+        self.assertTrue(all(row["prior_reason"] for row in weekly["table"]["rows"] if row["previous"]))
+
+    async def test_http_chat_and_clarification_contract(self):
+        no_key = await self.http.post("/api/chat", json={"question": "Что с выпуском?"})
+        self.assertEqual(no_key.status_code, 503)
+        body = {"question": "Покажи выпуск.", "context": {"line": "А"}}
+        with patch("llm.run_chat", side_effect=llm.ChatClarification("period")):
+            clarification = await self.http.post("/api/chat", json=body)
+        self.assertEqual(clarification.status_code, 422)
+        self.assertEqual(clarification.json()["clarification"], "period")
+        body["clarifications"] = [{"topic": "period", "answer": "За 5 смен"}]
+        with patch("llm.run_chat", side_effect=llm.ChatClarification("metric")) as provider:
+            response = await self.http.post("/api/chat", json=body)
+        self.assertEqual(response.json()["clarification"], "metric")
+        self.assertEqual(provider.call_args.args[1], body["question"])
+        self.assertEqual(provider.call_args.args[2]["line"], "А")
+        self.assertEqual(provider.call_args.kwargs["clarifications"], body["clarifications"])
+
+    async def test_health_checks_the_database(self):
+        self.assertEqual((await self.http.get("/api/health")).status_code, 200)
+        self.db.unlink()
+        self.assertEqual((await self.http.get("/api/health")).status_code, 503)
+        self.assertFalse(self.db.exists())
 
     async def test_invalid_inputs_and_reopen(self):
         analytics.init_db(self.db)

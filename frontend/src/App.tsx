@@ -1,13 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ask, buildReport, getConfig } from "./api";
+import { ask, buildReport, ClarificationRequired, getConfig } from "./api";
 import { ChartPanel } from "./components/ChartPanel";
 import { ChatPanel } from "./components/ChatPanel";
 import { FiltersBar } from "./components/FiltersBar";
 import { KpiGrid } from "./components/KpiGrid";
 import { TablePanel } from "./components/TablePanel";
-import type { Config, Message, Report } from "./types";
+import type { ChatRequest, ClarificationTopic, Config, Message, Report } from "./types";
 
-const START_QUESTION = "Как цех выполнил план за последние 5 смен?";
 const START_TOOL = "shift_summary";
 
 const sections = [
@@ -31,34 +30,29 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [question, setQuestion] = useState("");
+  const [continueReport, setContinueReport] = useState(false);
+  const [pending, setPending] = useState<{ request: ChatRequest; topic: ClarificationTopic } | null>(null);
   const controller = useRef<AbortController | null>(null);
 
-  const run = useCallback(async (
-    load: (signal: AbortSignal) => Promise<Report>,
-    label: string,
-    options: { reset?: boolean } = {}
-  ) => {
+  const run = useCallback(async (load: (signal: AbortSignal) => Promise<Report>, onResult?: {
+    success: (report: Report) => void;
+    failure: (error: unknown) => void;
+  }) => {
     controller.current?.abort();
     const current = new AbortController();
     controller.current = current;
     setBusy(true);
     setError("");
-    if (options.reset) setMessages([]);
-    setMessages(previous => [...previous, { role: "user", text: label }]);
 
     try {
       const result = await load(current.signal);
       if (controller.current !== current) return;
       setReport(result);
-      setMessages(previous => [
-        ...previous,
-        { role: "bot", text: result.summary, tips: result.recommendations }
-      ]);
+      onResult?.success(result);
     } catch (caught) {
       if (current.signal.aborted || controller.current !== current) return;
-      const text = caught instanceof Error ? caught.message : "Неизвестная ошибка.";
-      setError(text);
-      setMessages(previous => [...previous, { role: "bot", text }]);
+      if (onResult) onResult.failure(caught);
+      else setError(caught instanceof Error ? caught.message : "Неизвестная ошибка.");
     } finally {
       if (controller.current === current) {
         controller.current = null;
@@ -70,27 +64,65 @@ export default function App() {
   const request = useCallback((
     tool: string,
     args: object,
-    label: string,
     context = report?.filters ?? {}
   ) => {
-    run(signal => buildReport(tool, args, context, signal), label);
+    run(signal => buildReport(tool, args, context, signal));
   }, [report, run]);
 
-  const submit = useCallback((text: string) => {
+  const submit = useCallback((text: string, followUp = continueReport) => {
     const value = text.trim();
-    if (!value) return;
+    if (!value || controller.current || config?.mode !== "llm") return;
+
+    const chatRequest: ChatRequest = pending ? {
+      ...pending.request,
+      clarifications: [...(pending.request.clarifications ?? []), { topic: pending.topic, answer: value }]
+    } : { question: value, context: followUp ? report?.filters ?? {} : {} };
     setQuestion("");
-    run(signal => ask(value, report?.filters ?? {}, signal), value);
-  }, [report, run]);
+    setMessages(previous => [...previous, { role: "user", text: value }]);
+    run(signal => ask(chatRequest, signal), {
+      success: result => {
+        setPending(null);
+        setContinueReport(false);
+        setMessages(previous => [...previous, { role: "bot", text: result.summary, tips: result.recommendations }]);
+      },
+      failure: caught => {
+        let reply = caught instanceof Error ? caught.message : "Неизвестная ошибка.";
+        if (caught instanceof ClarificationRequired) {
+          if ((chatRequest.clarifications?.length ?? 0) < 4) {
+            setPending({ request: chatRequest, topic: caught.topic });
+          } else {
+            setPending(null);
+            reply += " Сформулируйте исходный вопрос целиком в одном сообщении.";
+          }
+        }
+        setMessages(previous => [...previous, { role: "bot", text: reply }]);
+      }
+    });
+  }, [config, continueReport, pending, report, run]);
+
+  const resetChat = useCallback(() => {
+    setQuestion("");
+    setMessages([]);
+    setPending(null);
+    setContinueReport(false);
+  }, []);
 
   const reset = useCallback(() => {
-    setQuestion("");
-    run(signal => buildReport(START_TOOL, {}, {}, signal), START_QUESTION, { reset: true });
-  }, [run]);
+    resetChat();
+    run(signal => buildReport(START_TOOL, {}, {}, signal));
+  }, [resetChat, run]);
 
   useEffect(() => {
-    getConfig().then(setConfig).catch(() => setConfig(null));
-    run(signal => buildReport(START_TOOL, {}, {}, signal), START_QUESTION, { reset: true });
+    const configRequest = new AbortController();
+    getConfig(configRequest.signal).then(setConfig).catch(() => {
+      if (!configRequest.signal.aborted) setConfig(null);
+    });
+    run(signal => buildReport(START_TOOL, {}, {}, signal));
+    return () => {
+      configRequest.abort();
+      controller.current?.abort();
+      controller.current = null;
+    };
   }, [run]);
 
   const section: Section = report?.tool === "downtime_events" || report?.filters.view === "events"
@@ -101,9 +133,9 @@ export default function App() {
 
   function openSection(next: Section) {
     if (next === "events") {
-      request("downtime_events", { view: "events", metric: "down", min: 0, lag: false, top: 0 }, titles[next]);
+      request("downtime_events", { view: "events", metric: "down", min: 0, lag: false, top: 0 });
     } else {
-      request("shift_summary", { view: next, metric: "output", lag: false, top: 0, min: 0 }, titles[next]);
+      request("shift_summary", { view: next, metric: "output", lag: false, top: 0, min: 0 });
     }
   }
 
@@ -112,23 +144,20 @@ export default function App() {
       ? report!.filters.view
       : "shift";
     if (key === "down") {
-      request("downtime_events", { metric: "down", min: 0 }, "Простои");
+      request("downtime_events", { metric: "down", min: 0 });
     } else if (key === "load") {
-      request("equipment_load", { metric: "load", view: "machine" }, "Загрузка оборудования");
+      request("equipment_load", { metric: "load", view: "machine" });
     } else {
-      request("shift_summary", { metric: key, view, lag: false, top: 0, min: 0 },
-        key === "quality" ? "Доля брака" : "Выпуск продукции");
+      request("shift_summary", { metric: key, view, lag: false, top: 0, min: 0 });
     }
   }
 
   function changeLine(line: string) {
-    request(report?.filters.tool ?? START_TOOL, { line, machine: "Все" },
-      line === "Все" ? "Все линии" : `Линия ${line}`);
+    request(report?.filters.tool ?? START_TOOL, { line, machine: "Все" });
   }
 
   function changeCount(count: number) {
-    request(report?.filters.tool ?? START_TOOL, { count, since: "", until: "", offset: 0 },
-      `Смен: ${count}`);
+    request(report?.filters.tool ?? START_TOOL, { count, since: "", until: "", offset: 0 });
   }
 
   return (
@@ -164,7 +193,7 @@ export default function App() {
               busy={busy}
               onLine={changeLine}
               onCount={changeCount}
-              onReset={() => request(START_TOOL, {}, "Сбросить фильтры", {})}
+              onReset={() => request(START_TOOL, {}, {})}
             />
           </div>
         </section>
@@ -173,7 +202,8 @@ export default function App() {
 
         {report ? (
           <>
-            <KpiGrid kpis={report.kpis} busy={busy} onSelect={selectMetric} />
+            <KpiGrid kpis={report.kpis} busy={busy} onSelect={selectMetric}
+              downtimeThreshold={report.filters.basis === "downtime_events" ? report.filters.min : 0} />
             <div className="workspace">
               <div className="analysis">
                 <ChartPanel
@@ -181,11 +211,17 @@ export default function App() {
                   busy={busy}
                   onGrain={grain => request(
                     report.filters.tool,
-                    { grain },
-                    grain === "hour" ? "По часам" : "По сменам"
+                    { grain }
                   )}
                 />
                 <TablePanel report={report} />
+                {report.mode === "direct" && (
+                  <section className="panel report-summary">
+                    <h2>Вывод по отчёту</h2>
+                    <p>{report.summary}</p>
+                    {report.recommendations.map(tip => <p key={tip}><strong>Рекомендация. </strong>{tip}</p>)}
+                  </section>
+                )}
               </div>
               <ChatPanel
                 messages={messages}
@@ -194,7 +230,10 @@ export default function App() {
                 question={question}
                 onQuestion={setQuestion}
                 onAsk={submit}
-                onReset={reset}
+                onReset={resetChat}
+                waitingForClarification={pending !== null}
+                continueReport={continueReport}
+                onContinueReport={setContinueReport}
               />
             </div>
           </>
@@ -216,7 +255,8 @@ export default function App() {
             <dt>Загрузка и простои</dt>
             <dd>
               Загрузка = рабочие машино-минуты / доступные машино-минуты × 100 %.
-              Порог длительности применяется к отдельным событиям журнала.
+              Порог применяется к отдельным событиям журнала в обоих периодах.
+              Для загрузки учитываются все простои.
             </dd>
             <dt>Сравнение периодов</dt>
             <dd>Берутся те же станки и часы ровно на семь суток раньше. Пропуски отмечены прочерком.</dd>
@@ -231,7 +271,7 @@ export default function App() {
 
         <footer>
           <span>Такт / Производственная аналитика</span>
-          <span>Данные обновляются при каждом запросе</span>
+          <span>Отчёт рассчитывается при каждом запросе</span>
         </footer>
       </main>
     </div>
