@@ -218,6 +218,15 @@ main {
   border-radius: var(--radius);
 }
 
+.stale-note {
+  margin-bottom: 16px;
+  padding: 9px 12px;
+  border: 1px dashed var(--line);
+  border-radius: var(--radius);
+  color: var(--muted);
+  font-size: 13px;
+}
+
 .kpis {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -271,15 +280,26 @@ main {
   grid-template-columns: minmax(0, 1.9fr) minmax(300px, 1fr);
   gap: 16px;
   align-items: start;
+  min-width: 0;
+}
+
+.workspace > * {
+  min-width: 0;
 }
 
 .analysis {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   min-width: 0;
 }
 
+.analysis > * {
+  min-width: 0;
+}
+
 .panel {
+  min-width: 0;
   border: 1px solid var(--line);
   border-radius: var(--radius);
   background: var(--panel);
@@ -321,11 +341,63 @@ main {
   color: var(--fg);
 }
 
+.chart-shell {
+  position: relative;
+  margin: 12px 12px 0;
+  cursor: crosshair;
+}
+
 .chart {
   display: block;
   width: 100%;
   height: auto;
-  padding: 12px 12px 0;
+}
+
+.chart:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+
+.chart-tip {
+  position: absolute;
+  z-index: 2;
+  min-width: 168px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 18%);
+  pointer-events: none;
+  transform: translate(-50%, -110%);
+}
+
+.chart-tip.below {
+  transform: translate(-50%, 14px);
+}
+
+.chart-tip-title {
+  margin-bottom: 4px;
+  color: var(--muted);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.chart-tip-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 14px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.chart-tip-row span {
+  color: var(--muted);
+}
+
+.chart-tip-row strong {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 .note {
@@ -353,6 +425,13 @@ main {
   font-size: 12px;
 }
 
+.table-sort {
+  margin-top: 10px;
+  padding: 0 18px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
 .button {
   padding: 5px 10px;
   border: 1px solid var(--line);
@@ -373,7 +452,9 @@ main {
 
 .table-wrap {
   margin-top: 12px;
+  max-width: 100%;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
 }
 
 table {
@@ -438,6 +519,7 @@ td.empty {
 .chat {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   min-height: 560px;
 }
 
@@ -450,17 +532,108 @@ td.empty {
   border-bottom: 1px solid var(--line);
 }
 
+.chat-head > div {
+  min-width: 0;
+}
+
 .chat-mode {
   margin-top: 2px;
   color: var(--muted);
   font-size: 12px;
 }
 
+.chat-progress {
+  position: relative;
+  height: 2px;
+  overflow: hidden;
+  background: var(--subtle);
+}
+
+.chat-progress span {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 35%;
+  background: var(--fg);
+  animation: chat-progress 1.5s ease-in-out infinite;
+}
+
+@keyframes chat-progress {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(320%);
+  }
+}
+
+.thinking-text {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  color: var(--muted);
+}
+
+.thinking-dots {
+  display: inline-flex;
+  gap: 3px;
+}
+
+.thinking-dots > span {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--muted);
+  animation: thinking-bounce 1.2s ease-in-out infinite;
+}
+
+.thinking-dots > span:nth-child(2) {
+  animation-delay: 0.18s;
+}
+
+.thinking-dots > span:nth-child(3) {
+  animation-delay: 0.36s;
+}
+
+@keyframes thinking-bounce {
+  0%,
+  80%,
+  100% {
+    opacity: 0.25;
+    transform: translateY(0);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-3px);
+  }
+}
+
+.thinking-time {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-progress span,
+  .thinking-dots > span {
+    animation: none;
+  }
+
+  .chat-progress span {
+    width: 100%;
+    opacity: 0.5;
+  }
+}
+
 .conversation {
   flex: 1;
+  min-height: 0;
   max-height: 520px;
   overflow: auto;
   padding: 16px 18px;
+  overflow-wrap: anywhere;
 }
 
 .message + .message {
@@ -529,6 +702,7 @@ td.empty {
 
 .ask textarea {
   flex: 1;
+  min-width: 0;
   min-height: 46px;
   max-height: 140px;
   padding: 8px 10px;
@@ -546,53 +720,6 @@ td.empty {
 .loading {
   padding: 30px 0;
   color: var(--muted);
-}
-
-.about {
-  margin-top: 24px;
-  padding-top: 14px;
-  border-top: 1px solid var(--line);
-}
-
-.about summary {
-  cursor: pointer;
-  font-weight: 600;
-}
-
-.about p,
-.about dl {
-  margin-top: 10px;
-  color: var(--muted);
-  font-size: 13px;
-}
-
-.about dt {
-  margin-top: 8px;
-  color: var(--fg);
-  font-weight: 600;
-}
-
-.about dd {
-  margin-left: 0;
-}
-
-footer {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  margin-top: 24px;
-  padding-top: 14px;
-  border-top: 1px solid var(--line);
-  color: var(--muted);
-  font-size: 12px;
-}
-
-.chart {
-  display: block;
-  width: 100%;
-  height: auto;
-  padding: 12px 12px 0;
 }
 
 .chart .grid-line {
@@ -643,6 +770,31 @@ footer {
 
 .chart .marker.downtime {
   fill: var(--fg);
+}
+
+.chart .focus-line {
+  stroke: var(--muted);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+  pointer-events: none;
+}
+
+.chart .focus-dot {
+  stroke: var(--panel);
+  stroke-width: 2;
+}
+
+.chart .focus-dot.actual {
+  fill: var(--fg);
+}
+
+.chart .focus-dot.plan,
+.chart .focus-dot.previous {
+  fill: var(--muted);
+}
+
+.chart .series-dot {
+  transition: r 120ms ease;
 }
 
 .legend {

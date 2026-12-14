@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Config, Message } from "../types";
 
 const prompts = [
@@ -12,6 +12,13 @@ const shortPrompts: Record<string, string> = {
   "Выведи топ-3 станка по доле брака": "Топ-3 по браку",
   "Покажи простои длиннее 30 минут с причиной": "Простои > 30 мин"
 };
+
+function thinkingLabel(seconds: number) {
+  if (seconds < 4) return "Такт думает над запросом…";
+  if (seconds < 15) return "Такт считает по данным…";
+  if (seconds < 30) return "Всё ещё считаю, это может занять до минуты…";
+  return "Запрос всё ещё выполняется…";
+}
 
 interface Props {
   messages: Message[];
@@ -31,15 +38,29 @@ export function ChatPanel({
   waitingForClarification, continueReport, onContinueReport
 }: Props) {
   const log = useRef<HTMLDivElement>(null);
+  const [elapsed, setElapsed] = useState(0);
 
   useEffect(() => {
     log.current?.scrollTo({ top: log.current.scrollHeight });
-  }, [messages]);
+  }, [messages, busy]);
+
+  useEffect(() => {
+    if (!busy) {
+      setElapsed(0);
+      return;
+    }
+    const started = Date.now();
+    setElapsed(0);
+    const timer = window.setInterval(() => {
+      setElapsed(Math.floor((Date.now() - started) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [busy]);
 
   const available = config?.mode === "llm";
   const canSubmit = available && !busy;
   const mode = busy
-    ? "Обрабатываю запрос…"
+    ? `Обрабатываю запрос…${elapsed > 0 ? ` ${elapsed} с` : ""}`
     : config?.mode === "llm" ? `LLM · ${config.model}` : "Чат недоступен";
 
   return (
@@ -54,6 +75,12 @@ export function ChatPanel({
         </button>
       </header>
 
+      {busy && (
+        <div className="chat-progress" role="progressbar" aria-label="Запрос выполняется">
+          <span />
+        </div>
+      )}
+
       <div className="conversation" ref={log} role="log" aria-live="polite">
         {messages.map((message, index) => (
           <article key={index} className={`message ${message.role}`}>
@@ -67,6 +94,18 @@ export function ChatPanel({
             )}
           </article>
         ))}
+        {busy && (
+          <article className="message bot thinking">
+            <p className="message-meta">Такт</p>
+            <p className="message-text thinking-text">
+              <span className="thinking-dots" aria-hidden="true">
+                <span /><span /><span />
+              </span>
+              <span role="status">{thinkingLabel(elapsed)}</span>
+              {elapsed > 0 && <span className="thinking-time" aria-hidden="true">{elapsed} с</span>}
+            </p>
+          </article>
+        )}
       </div>
 
       {available ? <div className="chat-foot">

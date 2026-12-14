@@ -75,6 +75,19 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(rows[0]["hour_change"])
         self.assertEqual(rows[1]["hour_change"], rows[1]["good"] - rows[0]["good"])
 
+    async def test_machine_ranking_sorts_descending_by_selected_metric(self):
+        defects = await self.report("machine_ranking", {"top": 10})
+        counts = [row["bad"] for row in defects["table"]["rows"]]
+        self.assertEqual(counts, sorted(counts, reverse=True))
+        self.assertEqual(defects["filters"]["metric"], "defects")
+        self.assertEqual(defects["table"]["columns"][1]["key"], "bad")
+        self.assertEqual(len(defects["table"]["rows"]), 4)
+        self.assertIn("показаны все", " ".join(defects["facts"]))
+        quality = await self.report("machine_ranking", {"metric": "quality", "top": 10})
+        rates = [row["rate"] for row in quality["table"]["rows"]]
+        self.assertEqual(rates, sorted(rates, reverse=True))
+        self.assertEqual(quality["table"]["columns"][1]["key"], "rate")
+
     async def test_selected_defect_uses_total_production_in_both_periods(self):
         filters = {"defect": "Размер"}
         all_defects = await self.report("shift_summary", {"compare": "week"})

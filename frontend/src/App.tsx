@@ -32,6 +32,7 @@ export default function App() {
   const [question, setQuestion] = useState("");
   const [continueReport, setContinueReport] = useState(false);
   const [pending, setPending] = useState<{ request: ChatRequest; topic: ClarificationTopic } | null>(null);
+  const [stale, setStale] = useState(false);
   const controller = useRef<AbortController | null>(null);
 
   const run = useCallback(async (load: (signal: AbortSignal) => Promise<Report>, onResult?: {
@@ -43,6 +44,7 @@ export default function App() {
     controller.current = current;
     setBusy(true);
     setError("");
+    setStale(false);
 
     try {
       const result = await load(current.signal);
@@ -51,6 +53,7 @@ export default function App() {
       onResult?.success(result);
     } catch (caught) {
       if (current.signal.aborted || controller.current !== current) return;
+      if (!(caught instanceof ClarificationRequired)) setStale(true);
       if (onResult) onResult.failure(caught);
       else setError(caught instanceof Error ? caught.message : "Неизвестная ошибка.");
     } finally {
@@ -105,12 +108,10 @@ export default function App() {
     setMessages([]);
     setPending(null);
     setContinueReport(false);
-  }, []);
-
-  const reset = useCallback(() => {
-    resetChat();
     run(signal => buildReport(START_TOOL, {}, {}, signal));
-  }, [resetChat, run]);
+  }, [run]);
+
+  const reset = resetChat;
 
   useEffect(() => {
     const configRequest = new AbortController();
@@ -202,6 +203,11 @@ export default function App() {
 
         {report ? (
           <>
+            {stale && !busy && (
+              <p className="stale-note" role="status">
+                Показан последний успешный расчёт: новый запрос завершился ошибкой.
+              </p>
+            )}
             <KpiGrid kpis={report.kpis} busy={busy} onSelect={selectMetric}
               downtimeThreshold={report.filters.basis === "downtime_events" ? report.filters.min : 0} />
             <div className="workspace">
@@ -240,39 +246,6 @@ export default function App() {
         ) : (
           <p className="loading">{busy ? "Загружаю отчёт…" : "Нет данных."}</p>
         )}
-
-        <details className="about">
-          <summary>Данные и методика</summary>
-          <p>
-            Учебная витрина: 42 смены по 12 часов, с 29 октября 08:00 по 19 ноября 08:00 2026 года.
-            Время местное. Линия А — станки S-101 и S-102, линия Б — S-201 и S-202.
-          </p>
-          <dl>
-            <dt>Выпуск и план</dt>
-            <dd>Отклонение = (факт − план) / план × 100 %. Существенное отставание начинается с 10 %.</dd>
-            <dt>Доля брака</dt>
-            <dd>Брак / (годные детали + весь брак) × 100 %.</dd>
-            <dt>Загрузка и простои</dt>
-            <dd>
-              Загрузка = рабочие машино-минуты / доступные машино-минуты × 100 %.
-              Порог применяется к отдельным событиям журнала в обоих периодах.
-              Для загрузки учитываются все простои.
-            </dd>
-            <dt>Сравнение периодов</dt>
-            <dd>Берутся те же станки и часы ровно на семь суток раньше. Пропуски отмечены прочерком.</dd>
-            <dt>Как считается ответ</dt>
-            <dd>
-              Сервер выполняет SQL-запросы к SQLite и отдаёт ряды данных.
-              График строится в браузере по этим рядам.
-              При подключённой модели она выбирает расчётную функцию, а текст собирается из проверенных фактов.
-            </dd>
-          </dl>
-        </details>
-
-        <footer>
-          <span>Такт / Производственная аналитика</span>
-          <span>Отчёт рассчитывается при каждом запросе</span>
-        </footer>
       </main>
     </div>
   );

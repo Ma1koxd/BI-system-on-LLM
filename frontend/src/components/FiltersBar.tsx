@@ -29,7 +29,9 @@ export function FiltersBar({ report, busy, onLine, onCount, onReset }: Props) {
     filters && filters.status !== "Все" ? `Заказ · ${filters.status}` : "",
     filters && filters.defect !== "Все" ? `Дефект · ${filters.defect}` : "",
     filters?.lag ? `Отставание ≥ ${formatNumber(filters.threshold)} %` : "",
-    filters && filters.top > 0 ? `Топ-${filters.top}` : "",
+    filters && filters.top > 0
+      ? `Топ-${filters.top}${report && report.table.rows.length < filters.top ? ` · доступно ${report.table.rows.length}` : ""}`
+      : "",
     filters?.compare === "week" ? "Сравнение с прошлой неделей" : "",
     filters && filters.offset > 0 ? "Неделей ранее" : "",
     filters && filters.basis === "downtime_events" && filters.min > 0

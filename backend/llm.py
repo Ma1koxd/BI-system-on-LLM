@@ -90,7 +90,9 @@ INSTRUCTIONS = """Ты аналитик цеха. Выбери одну функ
 Запрос об отстающих сменах и их браке решается одним вызовом plan_shortfalls;
 «только ночные» уточняет текущий отчёт; сравнение с предыдущей неделей вызывает
 compare_week с сохранением выборки; порог длительности относится к отдельному
-событию простоя. Пользуйся параметрами и перечислениями из описаний функций.
+событию простоя. «Топ станков по браку» — machine_ranking с metric=defects
+(количество брака), «по доле брака» — с metric=quality (процент). Пользуйся
+параметрами и перечислениями из описаний функций.
 Когда функция вернёт список проверенных фактов и рекомендаций, ответь по схеме
 JSON: выбери идентификаторы фактов по вопросу в порядке важности и подходящую
 рекомендацию. Отсутствие записей также является результатом. Все выводы,
@@ -192,6 +194,10 @@ def _analyze(client, db_path, question, context, model, router, clarifications):
         raise ProviderError("Модель выбрала неизвестную расчётную функцию.")
     if not args.keys() <= set((*SCOPE_ARGUMENTS, *TOOL_ARGUMENTS[name])):
         raise ProviderError("Модель передала параметры, которые не поддерживает расчётная функция.")
+    if name == "machine_ranking":
+        phrase = question.lower()
+        if "брак" in phrase:
+            args["metric"] = "quality" if "дол" in phrase else "defects"
     logger.debug("llm selected tool: %s", name)
     try:
         report = execute_tool(db_path, name, args, context)

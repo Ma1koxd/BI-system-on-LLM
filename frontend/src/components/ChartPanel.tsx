@@ -1,3 +1,5 @@
+import { useEffect, useState } from "react";
+import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
 import { seriesSegments } from "../chartSeries";
 import { formatNumber } from "../format";
 import type { Report } from "../types";
@@ -42,6 +44,47 @@ export function ChartPanel({ report, busy, onGrain }: Props) {
   const labelIndexes = points.length <= 8
     ? points.map((_, index) => index)
     : [0, Math.floor((points.length - 1) / 2), points.length - 1];
+  const [hovered, setHovered] = useState<number | null>(null);
+  const hoveredPoint = hovered !== null ? points[hovered] : undefined;
+
+  useEffect(() => {
+    setHovered(null);
+  }, [report]);
+
+  function focusPoint(event: ReactPointerEvent<SVGSVGElement>) {
+    if (!points.length) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    const x = ((event.clientX - rect.left) / rect.width) * WIDTH;
+    let nearest = 0;
+    let distance = Number.POSITIVE_INFINITY;
+    points.forEach((point, index) => {
+      const current = Math.abs(xAt(point.tick) - x);
+      if (current < distance) {
+        distance = current;
+        nearest = index;
+      }
+    });
+    setHovered(previous => previous === nearest ? previous : nearest);
+  }
+
+  function moveFocus(event: ReactKeyboardEvent<SVGSVGElement>) {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    const direction = event.key === "ArrowRight" ? 1 : -1;
+    setHovered(previous => {
+      if (previous === null) return direction > 0 ? 0 : points.length - 1;
+      return Math.max(0, Math.min(points.length - 1, previous + direction));
+    });
+  }
+
+  const tipValues = hoveredPoint
+    ? [hoveredPoint.actual, hoveredPoint.plan, hoveredPoint.previous]
+        .filter((value): value is number => value !== null && Number.isFinite(value))
+    : [];
+  const tipY = tipValues.length ? yAt(Math.max(...tipValues)) : MARGIN.top;
+  const tipLeft = hoveredPoint ? Math.min(86, Math.max(14, xAt(hoveredPoint.tick) / WIDTH * 100)) : 0;
+  const tipTop = Math.min(76, Math.max(20, tipY / HEIGHT * 100));
+  const noteUnit = report.unit.endsWith(".") ? report.unit : `${report.unit}.`;
 
   return (
     <section className="panel">
@@ -61,50 +104,110 @@ export function ChartPanel({ report, busy, onGrain }: Props) {
       </header>
 
       {points.length > 0 ? (
-        <svg className="chart" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="img" aria-label={report.metric_label}>
-          {ticks.map((tick, index) => (
-            <g key={index}>
+        <div className="chart-shell">
+          <svg
+            className="chart"
+            viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
+            role="img"
+            tabIndex={0}
+            aria-label={`${report.metric_label}. Наведите курсор на график или используйте стрелки влево и вправо, чтобы увидеть значения точек.`}
+            onPointerMove={focusPoint}
+            onPointerDown={focusPoint}
+            onPointerLeave={() => setHovered(null)}
+            onBlur={() => setHovered(null)}
+            onKeyDown={moveFocus}
+          >
+            {ticks.map((tick, index) => (
+              <g key={index}>
+                <line
+                  x1={MARGIN.left}
+                  x2={WIDTH - MARGIN.right}
+                  y1={yAt(tick)}
+                  y2={yAt(tick)}
+                  className="grid-line"
+                />
+                <text x={MARGIN.left - 6} y={yAt(tick) + 4} textAnchor="end" className="axis-label">
+                  {formatNumber(tick)}
+                </text>
+              </g>
+            ))}
+            {points.map((point, index) =>
+              point.downtime > 0 ? (
+                <circle
+                  key={`down-${index}`}
+                  cx={xAt(point.tick)}
+                  cy={HEIGHT - MARGIN.bottom + 12}
+                  r={hovered === index ? 4 : 3}
+                  className="marker downtime"
+                />
+              ) : null
+            )}
+            {hourly && planSegments.filter(segment => segment.length > 1).map(segment => (
+              <polygon key={segment[0].tick} className="plan-zone"
+                points={`${xAt(segment[0].tick)},${yAt(0)} ${coordinates(segment)} ${xAt(segment[segment.length - 1].tick)},${yAt(0)}`} />
+            ))}
+            {hoveredPoint && (
               <line
-                x1={MARGIN.left}
-                x2={WIDTH - MARGIN.right}
-                y1={yAt(tick)}
-                y2={yAt(tick)}
-                className="grid-line"
+                x1={xAt(hoveredPoint.tick)}
+                x2={xAt(hoveredPoint.tick)}
+                y1={MARGIN.top}
+                y2={HEIGHT - MARGIN.bottom}
+                className="focus-line"
               />
-              <text x={MARGIN.left - 6} y={yAt(tick) + 4} textAnchor="end" className="axis-label">
-                {formatNumber(tick)}
+            )}
+            {plotted.map(({ key, segments }) => segments.map(segment => {
+              const first = segment[0];
+              return segment.length > 1
+                ? <polyline key={`${key}-${first.tick}`} points={coordinates(segment)} className={`series ${key}`} />
+                : <circle key={`${key}-${first.tick}`} cx={xAt(first.tick)} cy={yAt(first.value)} r={2.5}
+                    className={`series-dot ${key}`} />;
+            }))}
+            {points.length <= 24 && points.map((point, index) =>
+              point.actual !== null ? (
+                <circle key={`point-${index}`} cx={xAt(point.tick)} cy={yAt(point.actual)}
+                  r={hovered === index ? 3.5 : 2} className="series-dot actual" />
+              ) : null
+            )}
+            {hoveredPoint && (
+              <g aria-hidden="true">
+                {(["previous", "plan", "actual"] as const).map(key => {
+                  const value = hoveredPoint[key];
+                  return value !== null ? (
+                    <circle key={key} cx={xAt(hoveredPoint.tick)} cy={yAt(value)} r={4.5}
+                      className={`focus-dot ${key}`} />
+                  ) : null;
+                })}
+              </g>
+            )}
+            {labelIndexes.map(index => (
+              <text key={`label-${index}`} x={xAt(points[index].tick)} y={HEIGHT - 8} textAnchor="middle" className="axis-label">
+                {String(points[index].label).replace(" · ", " ")}
               </text>
-            </g>
-          ))}
-          {points.map((point, index) =>
-            point.downtime > 0 ? (
-              <circle
-                key={`down-${index}`}
-                cx={xAt(point.tick)}
-                cy={HEIGHT - MARGIN.bottom + 12}
-                r={3}
-                className="marker downtime"
-              />
-            ) : null
+            ))}
+            <text x={MARGIN.left} y={12} className="axis-label">{report.unit}</text>
+          </svg>
+          {hoveredPoint && (
+            <div
+              className={`chart-tip${tipTop < 45 ? " below" : ""}`}
+              style={{ left: `clamp(90px, ${tipLeft}%, calc(100% - 90px))`, top: `${tipTop}%` }}
+              role="status"
+            >
+              <p className="chart-tip-title">{String(hoveredPoint.label).replace(" · ", " ")}</p>
+              {hoveredPoint.actual !== null && (
+                <p className="chart-tip-row"><span>Факт</span><strong>{formatNumber(hoveredPoint.actual)} {report.unit}</strong></p>
+              )}
+              {hoveredPoint.plan !== null && (
+                <p className="chart-tip-row"><span>План</span><strong>{formatNumber(hoveredPoint.plan)} {report.unit}</strong></p>
+              )}
+              {hoveredPoint.previous !== null && (
+                <p className="chart-tip-row"><span>Неделей ранее</span><strong>{formatNumber(hoveredPoint.previous)} {report.unit}</strong></p>
+              )}
+              {hoveredPoint.downtime > 0 && (
+                <p className="chart-tip-row"><span>Простой</span><strong>{formatNumber(hoveredPoint.downtime)} мин</strong></p>
+              )}
+            </div>
           )}
-          {hourly && planSegments.filter(segment => segment.length > 1).map(segment => (
-            <polygon key={segment[0].tick} className="plan-zone"
-              points={`${xAt(segment[0].tick)},${yAt(0)} ${coordinates(segment)} ${xAt(segment[segment.length - 1].tick)},${yAt(0)}`} />
-          ))}
-          {plotted.map(({ key, segments }) => segments.map(segment => {
-            const first = segment[0];
-            return segment.length > 1
-              ? <polyline key={`${key}-${first.tick}`} points={coordinates(segment)} className={`series ${key}`} />
-              : <circle key={`${key}-${first.tick}`} cx={xAt(first.tick)} cy={yAt(first.value)} r={2.5}
-                  className={`series-dot ${key}`} />;
-          }))}
-          {labelIndexes.map(index => (
-            <text key={`label-${index}`} x={xAt(points[index].tick)} y={HEIGHT - 8} textAnchor="middle" className="axis-label">
-              {String(points[index].label).replace(" · ", " ")}
-            </text>
-          ))}
-          <text x={MARGIN.left} y={12} className="axis-label">{report.unit}</text>
-        </svg>
+        </div>
       ) : (
         <p className="empty">Нет точек для выбранной выборки</p>
       )}
@@ -121,7 +224,8 @@ export function ChartPanel({ report, busy, onGrain }: Props) {
       <p className="note">
         {report.filters.compare === "week"
           ? "Сравнение с теми же часами и оборудованием семь суток назад."
-          : `${report.metric_label} ${hourly ? "по часам" : "по сменам"}, ${report.unit}.`}
+          : `${report.metric_label} ${hourly ? "по часам" : "по сменам"}, ${noteUnit}`}
+        {" "}Наведите на график или используйте стрелки влево и вправо, чтобы увидеть значения.
       </p>
     </section>
   );

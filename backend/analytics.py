@@ -18,7 +18,7 @@ TOOL_DESCRIPTIONS = {
     "shift_summary": "Сводка план/факт по сменам и линиям. Поддерживает группировку по линии или станку, средний часовой выпуск и отбор активных заказов.",
     "plan_shortfalls": "Группы с отставанием от плана не менее threshold процентов. По умолчанию 10 %. Выводит долю брака; худшее отклонение первым.",
     "hourly_output": "Динамика по часам с планом, простоями и изменением к предыдущему последовательному часу.",
-    "machine_ranking": "Топ станков по показателю metric. По умолчанию три станка по наибольшей доле брака.",
+    "machine_ranking": "Топ станков по показателю metric. По умолчанию три станка по числу брака (metric=defects); для доли брака используйте metric=quality.",
     "compare_week": "Сопоставление выбранных групп с теми же станками и часами на 7 дней раньше. Сохраняет текущий рейтинг и порог.",
     "downtime_events": "Журнал событий с причиной и временем начала/окончания. min задаёт строгий порог длительности события в минутах.",
     "defect_breakdown": "Число и доля бракованных изделий по трём причинам или одной выбранной причине.",
@@ -34,6 +34,7 @@ DEFAULT_FILTERS = {
 METRICS = {
     "output": ("good", "Выпуск продукции", "шт."),
     "quality": ("rate", "Доля брака", "%"),
+    "defects": ("bad", "Брак", "шт."),
     "load": ("load", "Загрузка оборудования", "%"),
     "down": ("down", "Простои", "мин"),
     "average": ("average", "Средний выпуск за час", "шт./ч"),
@@ -469,6 +470,15 @@ def _metrics_table(df, q, dims):
     if q["compare"] == "week":
         columns = columns + [col("previous", "Неделей ранее", unit),
                             col("difference", "Изменение", "п.п." if unit == "%" else unit)]
+    ranked = bool(
+        q["basis"] in ("machine_ranking", "equipment_load", "plan_shortfalls")
+        or q["top"] or dims == list(GROUPS["machine"])
+    )
+    sort_key = "deviation" if q["lag"] else field
+    if ranked and sort_key in {column["key"] for column in columns}:
+        metric_column = next(column for column in columns if column["key"] == sort_key)
+        rest = [column for column in columns if column["key"] != sort_key]
+        columns = rest[:len(dims)] + [metric_column] + rest[len(dims):]
     return {"columns": columns, "rows": [{c["key"]: row.get(c["key"]) for c in columns} for row in rows]}
 
 
@@ -597,12 +607,18 @@ def _facts(q, table, kpi, historical_kpi):
         for row in rows[:2]:
             who = ", ".join(str(row[k]) for k in ("shift_id", "line", "machine") if k in row)
             facts.append(f"{who}: выпуск {row['good']} из {row['plan']} шт., отклонение {_number(row['deviation'])} %, доля брака {_number(row['rate'])} %.")
+        if q["top"] and len(rows) < q["top"]:
+            facts.append(f"Доступно строк: {len(rows)} — показаны все, запрошено топ-{q['top']}.")
         return facts, "Сопоставьте эти смены с журналом простоев и причинами брака."
     if basis in ("machine_ranking", "equipment_load"):
         key, label, unit = METRICS[q["metric"]]
         top = max(rows, key=lambda r: float("-inf") if r[key] is None else r[key])
         group = ", ".join(str(top[k]) for k in ("shift_id", "line", "machine") if k in top)
-        return [f"Максимум показателя «{label}»: {group}, {_number(top[key])} {unit}."], "Сопоставьте различия между группами с заданиями смены и журналом оборудования."
+        fact = f"Максимум показателя «{label}»: {group}, {_number(top[key])} {unit}"
+        facts = [fact if fact.endswith(".") else f"{fact}."]
+        if q["top"] and len(rows) < q["top"]:
+            facts.append(f"Доступно строк: {len(rows)} — показаны все, запрошено топ-{q['top']}.")
+        return facts, "Сопоставьте различия между группами с заданиями смены и журналом оборудования."
     return [f"Выпуск: {kpi['good']} при плане {kpi['plan']} шт. Отклонение: {_number(kpi['deviation'])} %.",
             f"Доля брака: {_number(kpi['rate'])} %. Простои: {kpi['down']} машино-минут. Средний выпуск за час: {_number(kpi['average'])} шт."], "Изучите часы с отклонениями и проверьте соответствующие записи журнала простоев."
 
@@ -663,7 +679,7 @@ def hourly_output(db_path, arguments=None, previous_filters=None):
 
 def machine_ranking(db_path, arguments=None, previous_filters=None):
     return _analyze(db_path, "machine_ranking", arguments, previous_filters,
-                    view="machine", top=3, metric="quality")
+                    view="machine", top=3, metric="defects")
 
 
 def compare_week(db_path, arguments=None, previous_filters=None):

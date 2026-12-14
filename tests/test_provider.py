@@ -136,6 +136,16 @@ class ProviderProtocolTest(unittest.TestCase):
             ("S-102", 108, 1687), ("S-201", 121, 1954), ("S-202", 90, 1530),
         ])
 
+    def test_machine_ranking_by_defect_count_uses_descending_order(self):
+        with local_provider(tool_call("machine_ranking", {"top": 10, "metric": "quality"}),
+                            narrative("F1")):
+            result = run_chat(self.db, "Топ-10 станков по браку", {})
+        rows = result["table"]["rows"]
+        self.assertEqual(result["filters"]["metric"], "defects")
+        self.assertEqual([(r["machine"], r["bad"]) for r in rows], [
+            ("S-201", 121), ("S-102", 108), ("S-202", 90), ("S-101", 87),
+        ])
+
     def test_fabricated_fact_is_rejected(self):
         with local_provider(tool_call("shift_summary", {}), narrative("F999")):
             with self.assertRaisesRegex(ProviderError, "неизвестный результат"):
